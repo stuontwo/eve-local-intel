@@ -3,7 +3,9 @@ from __future__ import annotations
 import time
 from datetime import datetime, timedelta, timezone
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from html import escape
+from threading import Lock
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -13,11 +15,14 @@ import streamlit as st
 
 ESI_ROOT = "https://esi.evetech.net/latest"
 ZKB_ROOT = "https://zkillboard.com/api"
-USER_AGENT = "EveIntelBot/0.1 (personal pasted-name intel tool)"
+USER_AGENT = "EveIntelBot/0.1 (+https://eve-local-intel.streamlit.app/)"
 MAX_PILOTS = 10
 MAX_ASSOCIATE_GANG_SIZE = 20
 KILL_PAGE_SIZE = 200
 MAX_KILL_PAGES_PER_MONTH = 100
+ZKB_MIN_REQUEST_INTERVAL = 0.25
+_zkb_request_lock = Lock()
+_last_zkb_request_time = 0.0
 
 # zKillboard killmail records use ESI type IDs and inventory flags. High-slot
 # flags 27–34 identify modules fitted to a ship (rather than carried in cargo).
@@ -77,6 +82,7 @@ st.markdown(
 
 
 def get_json(url: str, *, method: str = "GET", payload: Any = None) -> Any:
+    global _last_zkb_request_time
     import json
 
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
@@ -84,34 +90,53 @@ def get_json(url: str, *, method: str = "GET", payload: Any = None) -> Any:
     if data is not None:
         headers["Content-Type"] = "application/json"
     request = Request(url, data=data, headers=headers, method=method)
-    try:
-        with urlopen(request, timeout=20) as response:
-            raw = response.read()
-            if response.headers.get("Content-Encoding") == "gzip":
-                import gzip
-                raw = gzip.decompress(raw)
-            import json
-            return json.loads(raw.decode("utf-8"))
-    except HTTPError as exc:
-        raise RuntimeError(f"API returned HTTP {exc.code}") from exc
-    except (URLError, TimeoutError) as exc:
-        raise RuntimeError("Could not reach the EVE or zKillboard API") from exc
+    for attempt in range(3):
+        if url.startswith(ZKB_ROOT):
+            # Keep request starts spaced out even when independent lookups run
+            # concurrently. This avoids bursts while overlapping network wait.
+            with _zkb_request_lock:
+                now = time.monotonic()
+                wait = ZKB_MIN_REQUEST_INTERVAL - (now - _last_zkb_request_time)
+                if wait > 0:
+                    time.sleep(wait)
+                _last_zkb_request_time = time.monotonic()
+        try:
+            with urlopen(request, timeout=20) as response:
+                raw = response.read()
+                if response.headers.get("Content-Encoding") == "gzip":
+                    import gzip
+                    raw = gzip.decompress(raw)
+                return json.loads(raw.decode("utf-8"))
+        except HTTPError as exc:
+            if exc.code == 429 and attempt < 2 and url.startswith(ZKB_ROOT):
+                try:
+                    retry_after = float(exc.headers.get("Retry-After", "1"))
+                except (TypeError, ValueError):
+                    retry_after = 1.0
+                time.sleep(max(1.0, min(retry_after, 30.0)))
+                continue
+            raise RuntimeError(f"API returned HTTP {exc.code}") from exc
+        except (URLError, TimeoutError) as exc:
+            raise RuntimeError("Could not reach the EVE or zKillboard API") from exc
+    raise RuntimeError("zKillboard is rate-limiting requests; please try again shortly")
 
 
 @st.cache_data(ttl=43200, show_spinner=False)
-def resolve_character(name: str) -> list[dict[str, Any]]:
+def resolve_characters(names: tuple[str, ...]) -> dict[str, list[dict[str, Any]]]:
     # ESI's public /search endpoint was removed. /universe/ids resolves names
     # to IDs and is documented to return exact matches only. Keep the equality
     # check as a second guard against accepting anything but the pasted name.
     resolved = get_json(
         f"{ESI_ROOT}/universe/ids/",
         method="POST",
-        payload=[name],
+        payload=list(names),
     )
-    return [
-        row for row in resolved.get("characters", [])
-        if row.get("name") == name
-    ]
+    matches = {name: [] for name in names}
+    for row in resolved.get("characters", []):
+        exact_name = row.get("name")
+        if exact_name in matches:
+            matches[exact_name].append(row)
+    return matches
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
@@ -128,35 +153,27 @@ def get_related_battle(system_id: int, report_time: str) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
-def related_participant_count(killmail: dict[str, Any]) -> int | None:
-    """Count unique pilots in the complete zKillboard related-battle report."""
-    attackers = killmail.get("attackers")
-    if not isinstance(attackers, list) or not attackers:
-        return None
-    # A single killmail already over the cap is certainly too large; avoid an
-    # unnecessary related-report request for it.
-    raw_count = len(attackers) + 1
-    if raw_count > MAX_ASSOCIATE_GANG_SIZE:
-        return raw_count
-
+def related_report_key(killmail: dict[str, Any]) -> tuple[int, str] | None:
+    """Return the cache key for the related report containing this killmail."""
     system_id = killmail.get("solar_system_id")
     timestamp = killmail.get("killmail_time")
     if not system_id or not timestamp:
         return None
     try:
         kill_time = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
-        report_time = kill_time.strftime("%Y%m%d%H00")
-        report = get_related_battle(int(system_id), report_time)
-    except Exception:
-        return None
-    if report.get("complete") is not True:
+        return int(system_id), kill_time.strftime("%Y%m%d%H00")
+    except (TypeError, ValueError):
         return None
 
+
+def related_report_participant_count(report: dict[str, Any]) -> int | None:
+    """Count unique pilots in a complete zKillboard related-battle report."""
+    if report.get("complete") is not True:
+        return None
     summary = report.get("summary", {})
     pilot_ids: set[int] = set()
     for side in ("teamA", "teamB"):
-        entries = summary.get(side, {}).get("list", [])
-        for entry in entries:
+        for entry in summary.get(side, {}).get("list", []):
             if entry.get("characterID") is not None:
                 pilot_ids.add(int(entry["characterID"]))
     for entry in summary.get("excluded", []):
@@ -198,8 +215,7 @@ def get_kills(character_id: int, lookback_days: int, side: str = "kills") -> lis
                 break
             if len(rows) < KILL_PAGE_SIZE:
                 break
-            # Be polite when paging through a busy killboard history.
-            time.sleep(0.12)
+            # get_json spaces zKillboard request starts, including concurrent calls.
     return sorted(collected.values(), key=lambda row: row.get("killmail_time", ""), reverse=True)
 
 
@@ -248,8 +264,13 @@ def classify_kill_share(kills: int, losses: int) -> tuple[float | None, str, str
 
 
 def analyze(character_id: int, name: str, lookback_days: int) -> dict[str, Any]:
-    kills = get_kills(character_id, lookback_days)
-    losses = get_kills(character_id, lookback_days, "losses")
+    # These histories are independent; overlap their network wait while the
+    # shared zKillboard request pacer keeps traffic polite.
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        kills_future = pool.submit(get_kills, character_id, lookback_days)
+        losses_future = pool.submit(get_kills, character_id, lookback_days, "losses")
+        kills = kills_future.result()
+        losses = losses_future.result()
     relevant = []
     for km in kills:
         attacker_ids = {
@@ -266,12 +287,41 @@ def analyze(character_id: int, name: str, lookback_days: int) -> dict[str, Any]:
     kill_share, kill_rating, kill_rating_class = classify_kill_share(len(relevant), len(pilot_losses))
 
     engagement_sizes: dict[int, int | None] = {}
+    related_key_by_kill_id: dict[int, tuple[int, str]] = {}
+    related_keys: set[tuple[int, str]] = set()
+    for km in [item[0] for item in relevant] + pilot_losses:
+        kill_id = int(km.get("killmail_id") or 0)
+        attackers = km.get("attackers")
+        if not isinstance(attackers, list) or not attackers:
+            engagement_sizes[kill_id] = None
+            continue
+        raw_count = len(attackers) + 1
+        if raw_count > MAX_ASSOCIATE_GANG_SIZE:
+            engagement_sizes[kill_id] = raw_count
+            continue
+        query_key = related_report_key(km)
+        if query_key is None:
+            engagement_sizes[kill_id] = None
+            continue
+        related_key_by_kill_id[kill_id] = query_key
+        related_keys.add(query_key)
+
+    # Many mails in one system/hour share the same report; fetch each report
+    # once, with modest concurrency to overlap latency without request bursts.
+    related_counts: dict[tuple[int, str], int | None] = {}
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        pending = {key: pool.submit(get_related_battle, *key) for key in related_keys}
+        for key, future in pending.items():
+            try:
+                related_counts[key] = related_report_participant_count(future.result())
+            except Exception:
+                related_counts[key] = None
+    for kill_id, query_key in related_key_by_kill_id.items():
+        engagement_sizes[kill_id] = related_counts.get(query_key)
 
     def participants_for(killmail: dict[str, Any]) -> int | None:
         kill_id = int(killmail.get("killmail_id") or 0)
-        if kill_id not in engagement_sizes:
-            engagement_sizes[kill_id] = related_participant_count(killmail)
-        return engagement_sizes[kill_id]
+        return engagement_sizes.get(kill_id)
 
     solo_count = sum(1 for km, _ in relevant if km.get("zkb", {}).get("solo") is True)
     solo_rate = solo_count / len(relevant) if relevant else None
@@ -496,6 +546,23 @@ def analyze(character_id: int, name: str, lookback_days: int) -> dict[str, Any]:
     }
 
 
+def analyze_many(pilots: list[tuple[str, int]], lookback_days: int) -> tuple[list[dict[str, Any]], dict[str, str]]:
+    """Analyze a small batch concurrently while preserving input order."""
+    results: list[dict[str, Any]] = []
+    failures: dict[str, str] = {}
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        pending = [
+            (name, pool.submit(analyze, character_id, name, lookback_days))
+            for name, character_id in pilots
+        ]
+        for name, future in pending:
+            try:
+                results.append(future.result())
+            except Exception as exc:
+                failures[name] = str(exc)
+    return results, failures
+
+
 st.markdown('<div class="eyebrow">EVE ONLINE · LOCAL INTEL</div>', unsafe_allow_html=True)
 st.markdown('<div class="hero-title">Know who just landed.</div>', unsafe_allow_html=True)
 st.markdown(
@@ -537,28 +604,25 @@ if go:
         st.warning("Paste at least one pilot name to start.")
     else:
         with st.spinner("Resolving names against EVE…"):
-            choices: dict[str, list[dict[str, Any]]] = {}
+            choices: dict[str, list[dict[str, Any]]] = {name: [] for name in names}
             failures: dict[str, str] = {}
-            for idx, name in enumerate(names):
-                try:
-                    choices[name] = resolve_character(name)
-                except Exception as exc:
-                    failures[name] = str(exc)
-                if idx < len(names) - 1:
-                    time.sleep(0.15)
+            try:
+                choices = resolve_characters(tuple(names))
+            except Exception as exc:
+                failures = {name: str(exc) for name in names}
         st.session_state["name_choices"] = choices
         st.session_state["lookup_failures"] = failures
 
         # For exact, unambiguous names, complete the lookup from the first click.
         if not any(len(matches) > 1 for matches in choices.values()):
-            results = []
             with st.spinner("Reading recent killboard activity…"):
-                for name, matches in choices.items():
-                    if len(matches) == 1:
-                        try:
-                            results.append(analyze(int(matches[0]["id"]), name, lookback_days))
-                        except Exception as exc:
-                            failures[name] = str(exc)
+                pilots = [
+                    (name, int(matches[0]["id"]))
+                    for name, matches in choices.items()
+                    if len(matches) == 1
+                ]
+                results, analysis_failures = analyze_many(pilots, lookback_days)
+                failures.update(analysis_failures)
             st.session_state["lookup_failures"] = failures
             st.session_state["intel_results"] = results
             exact_count = sum(1 for matches in choices.values() if len(matches) == 1)
@@ -589,13 +653,10 @@ if choices:
     if ambiguous and selections:
         st.caption("Choose the correct character above, then load intel.")
         if st.button("Get intel", type="primary", use_container_width=True):
-            results = []
             with st.spinner("Reading recent killboard activity…"):
-                for name, char_id in selections.items():
-                    try:
-                        results.append(analyze(char_id, name, lookback_days))
-                    except Exception as exc:
-                        st.error(f"Could not load intel for {name}: {exc}")
+                results, analysis_failures = analyze_many(list(selections.items()), lookback_days)
+            for failed_name, error in analysis_failures.items():
+                st.error(f"Could not load intel for {failed_name}: {error}")
             st.session_state["intel_results"] = results
 
 results = st.session_state.get("intel_results", [])
