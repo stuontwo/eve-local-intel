@@ -184,19 +184,6 @@ def related_report_participant_count(report: dict[str, Any]) -> int | None:
     return len(pilot_ids) if pilot_ids else None
 
 
-def killmail_participant_count(killmail: dict[str, Any]) -> int:
-    """Count distinct player characters on this one killmail, victim included."""
-    participant_ids = {
-        int(attacker["character_id"])
-        for attacker in killmail.get("attackers", [])
-        if attacker.get("character_id") is not None
-    }
-    victim_id = killmail.get("victim", {}).get("character_id")
-    if victim_id is not None:
-        participant_ids.add(int(victim_id))
-    return len(participant_ids)
-
-
 def get_kills(character_id: int, lookback_days: int, side: str = "kills") -> list[dict[str, Any]]:
     """Fetch every available page in each calendar month touched by the window."""
     now = datetime.now(timezone.utc)
@@ -367,7 +354,6 @@ def analyze(character_id: int, name: str, lookback_days: int) -> dict[str, Any]:
     for km, _ in relevant:
         participating_ships = set()
         pilot_ships = set()
-        killmail_participants = killmail_participant_count(km)
         participant_count = participants_for(km)
         small_gang = participant_count is not None and participant_count <= MAX_ASSOCIATE_GANG_SIZE
         for attacker in km.get("attackers", []):
@@ -383,14 +369,12 @@ def analyze(character_id: int, name: str, lookback_days: int) -> dict[str, Any]:
                     "killmail_id": int(km["killmail_id"]),
                     "time": km.get("killmail_time", ""),
                     "activity": "Kill",
-                    "killmail_participants": killmail_participants,
                     "related_participants": participant_count,
                 })
         kill_ship_ids[int(km.get("killmail_id", 0))] = participating_ships
         pilot_kill_ship_ids[int(km.get("killmail_id", 0))] = pilot_ships
     for km in pilot_losses:
         victim = km.get("victim", {})
-        killmail_participants = killmail_participant_count(km)
         participant_count = participants_for(km)
         if (participant_count is not None and participant_count <= MAX_ASSOCIATE_GANG_SIZE
             and int(victim.get("character_id") or 0) == character_id
@@ -402,7 +386,6 @@ def analyze(character_id: int, name: str, lookback_days: int) -> dict[str, Any]:
                 "killmail_id": int(km["killmail_id"]),
                 "time": km.get("killmail_time", ""),
                 "activity": "Loss",
-                "killmail_participants": killmail_participants,
                 "related_participants": participant_count,
             })
 
@@ -756,8 +739,7 @@ if results:
                         label = ship_names.get(record["ship_id"], f"Ship type {record['ship_id']}")
                         st.markdown(
                             f"- [{record['time'][:10]} · {label} · {record['activity']} · "
-                            f"{record['killmail_participants']} killmail participants "
-                            f"({record['related_participants']} in related engagement)]"
+                            f"{record['related_participants']} Related pilots]"
                             f"(https://zkillboard.com/kill/{record['killmail_id']}/)"
                         )
         with blops_col:
