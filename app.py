@@ -281,16 +281,6 @@ def analyze(character_id: int, name: str, lookback_days: int) -> dict[str, Any]:
         }
         if character_id in attacker_ids:
             relevant.append((km, attacker_ids - {character_id}))
-    gang_sizes = []
-    for km, _ in relevant:
-        player_attackers = {
-            int(attacker["character_id"])
-            for attacker in km.get("attackers", [])
-            if attacker.get("character_id") is not None
-        }
-        if character_id in player_attackers:
-            gang_sizes.append(len(player_attackers))
-    average_gang_size = sum(gang_sizes) / len(gang_sizes) if gang_sizes else None
     pilot_losses = [
         km for km in losses
         if int(km.get("victim", {}).get("character_id") or 0) == character_id
@@ -333,6 +323,16 @@ def analyze(character_id: int, name: str, lookback_days: int) -> dict[str, Any]:
     def participants_for(killmail: dict[str, Any]) -> int | None:
         kill_id = int(killmail.get("killmail_id") or 0)
         return engagement_sizes.get(kill_id)
+
+    # Use the same complete Related-report size used by the associate and ship
+    # filters. Large fleet fights and incomplete reports don't enter this mean.
+    gang_sizes = [
+        participant_count
+        for km, _ in relevant
+        if (participant_count := participants_for(km)) is not None
+        and participant_count <= MAX_ASSOCIATE_GANG_SIZE
+    ]
+    average_gang_size = sum(gang_sizes) / len(gang_sizes) if gang_sizes else None
 
     solo_count = sum(1 for km, _ in relevant if km.get("zkb", {}).get("solo") is True)
     solo_rate = solo_count / len(relevant) if relevant else None
@@ -717,7 +717,8 @@ if results:
             f"40–<60% Dangerous · 60–<80% Very Dangerous · ≥80% Deadly. "
             f"This is a killmail-count share ({len(report['kills'])} kills / {report['loss_count']} losses; "
             f"{activity_count} records), not an ISK-efficiency or skill score; small samples and incomplete killboard coverage can skew it. "
-            f"Average gang size uses unique player attackers per killmail, pilot included, across {report['average_gang_kill_count']} kills."
+        f"Average gang size uses complete zKillboard Related reports of ≤{MAX_ASSOCIATE_GANG_SIZE} unique pilots; "
+        f"large or incomplete engagements are excluded ({report['average_gang_kill_count']} qualifying kills)."
         )
         st.caption(report["danger_reason"] + f" Pattern uses all available zKillboard attacker killmails in the last {report['lookback_days']} days; coverage may be incomplete.")
 
