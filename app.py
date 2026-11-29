@@ -167,21 +167,54 @@ def related_report_key(killmail: dict[str, Any]) -> tuple[int, str] | None:
         return None
 
 
-def related_report_participant_count(report: dict[str, Any]) -> int | None:
-    """Count unique pilots on the two teams in a complete Related report.
-
-    ``summary.excluded`` is not part of the team pilot total shown on the
-    zKillboard Related page, so it must not be included in engagement size.
-    """
-    if report.get("complete") is not True:
-        return None
-    summary = report.get("summary", {})
+def related_report_participant_audit(report: dict[str, Any]) -> dict[str, Any]:
+    """Return the exact Related-report IDs used for the pilot count."""
+    summary = report.get("summary") if isinstance(report.get("summary"), dict) else {}
+    team_values: dict[str, list[Any]] = {"teamA": [], "teamB": []}
     pilot_ids: set[int] = set()
+    ignored_entries: list[dict[str, Any]] = []
+
     for side in ("teamA", "teamB"):
-        for entry in summary.get(side, {}).get("list", []):
-            if entry.get("characterID") is not None:
-                pilot_ids.add(int(entry["characterID"]))
-    return len(pilot_ids) if pilot_ids else None
+        side_data = summary.get(side)
+        entries = side_data.get("list", []) if isinstance(side_data, dict) else []
+        if not isinstance(entries, list):
+            entries = []
+        for index, entry in enumerate(entries):
+            raw_id = entry.get("characterID") if isinstance(entry, dict) else None
+            team_values[side].append(raw_id)
+            try:
+                character_id = int(raw_id)
+            except (TypeError, ValueError):
+                ignored_entries.append({"team": side, "index": index, "characterID": raw_id})
+                continue
+            if character_id <= 0:
+                ignored_entries.append({"team": side, "index": index, "characterID": raw_id})
+                continue
+            pilot_ids.add(character_id)
+
+    excluded = summary.get("excluded", [])
+    if not isinstance(excluded, list):
+        excluded = []
+    excluded_values = [
+        entry.get("characterID") if isinstance(entry, dict) else None
+        for entry in excluded
+    ]
+    complete = report.get("complete") is True
+    counted_ids = sorted(pilot_ids) if complete else []
+    return {
+        "complete": complete,
+        "teamA_character_ids_raw": team_values["teamA"],
+        "teamB_character_ids_raw": team_values["teamB"],
+        "counted_unique_character_ids": counted_ids,
+        "excluded_character_ids_not_counted": excluded_values,
+        "ignored_team_entries": ignored_entries,
+        "participant_count": len(counted_ids) if counted_ids else None,
+    }
+
+
+def related_report_participant_count(report: dict[str, Any]) -> int | None:
+    """Count unique positive pilot IDs in complete Related-report teams."""
+    return related_report_participant_audit(report)["participant_count"]
 
 
 def get_kills(character_id: int, lookback_days: int, side: str = "kills") -> list[dict[str, Any]]:
@@ -311,11 +344,14 @@ def analyze(character_id: int, name: str, lookback_days: int) -> dict[str, Any]:
     # Many mails in one system/hour share the same report; fetch each report
     # once, with modest concurrency to overlap latency without request bursts.
     related_counts: dict[tuple[int, str], int | None] = {}
+    related_audits: dict[tuple[int, str], dict[str, Any]] = {}
     with ThreadPoolExecutor(max_workers=3) as pool:
         pending = {key: pool.submit(get_related_battle, *key) for key in related_keys}
         for key, future in pending.items():
             try:
-                related_counts[key] = related_report_participant_count(future.result())
+                audit = related_report_participant_audit(future.result())
+                related_audits[key] = audit
+                related_counts[key] = audit["participant_count"]
             except Exception:
                 related_counts[key] = None
     for kill_id, query_key in related_key_by_kill_id.items():
@@ -364,12 +400,16 @@ def analyze(character_id: int, name: str, lookback_days: int) -> dict[str, Any]:
                 pilot_ships.add(int(type_id))
             if small_gang and int(attacker.get("character_id") or 0) == character_id and type_id:
                 ship_usage[int(type_id)] += 1
+                kill_id = int(km["killmail_id"])
+                query_key = related_key_by_kill_id.get(kill_id)
                 ship_usage_evidence.append({
                     "ship_id": int(type_id),
-                    "killmail_id": int(km["killmail_id"]),
+                    "killmail_id": kill_id,
                     "time": km.get("killmail_time", ""),
                     "activity": "Kill",
                     "related_participants": participant_count,
+                    "related_key": query_key,
+                    "related_audit": related_audits.get(query_key),
                 })
         kill_ship_ids[int(km.get("killmail_id", 0))] = participating_ships
         pilot_kill_ship_ids[int(km.get("killmail_id", 0))] = pilot_ships
@@ -381,12 +421,16 @@ def analyze(character_id: int, name: str, lookback_days: int) -> dict[str, Any]:
             and victim.get("ship_type_id")):
             type_id = int(victim["ship_type_id"])
             ship_usage[type_id] += 1
+            kill_id = int(km["killmail_id"])
+            query_key = related_key_by_kill_id.get(kill_id)
             ship_usage_evidence.append({
                 "ship_id": type_id,
-                "killmail_id": int(km["killmail_id"]),
+                "killmail_id": kill_id,
                 "time": km.get("killmail_time", ""),
                 "activity": "Loss",
                 "related_participants": participant_count,
+                "related_key": query_key,
+                "related_audit": related_audits.get(query_key),
             })
 
     # Lossmail fittings provide a direct cyno-capability clue. Only count a
@@ -735,13 +779,41 @@ if results:
             if report["ship_usage_evidence"]:
                 with st.expander("Audit records counted in ship ranking"):
                     ship_names = {type_id: ship_name for type_id, ship_name, _ in report["top_ships"]}
-                    for record in report["ship_usage_evidence"]:
+                    evidence = report["ship_usage_evidence"]
+                    for record in evidence:
                         label = ship_names.get(record["ship_id"], f"Ship type {record['ship_id']}")
                         st.markdown(
                             f"- [{record['time'][:10]} · {label} · {record['activity']} · "
                             f"{record['related_participants']} Related pilots]"
                             f"(https://zkillboard.com/kill/{record['killmail_id']}/)"
                         )
+                    audit_labels = [
+                        f"{record['time'][:10]} · {record['activity']} · kill {record['killmail_id']} · "
+                        f"{record['related_participants']} Related pilots"
+                        for record in evidence
+                    ]
+                    selected_audit = st.selectbox(
+                        "Inspect the IDs behind a participant count",
+                        range(len(evidence)),
+                        format_func=lambda index: audit_labels[index],
+                        key=f"related_count_audit_{report['id']}",
+                    )
+                    record = evidence[selected_audit]
+                    audit = record.get("related_audit")
+                    query_key = record.get("related_key")
+                    if query_key:
+                        system_id, report_time = query_key
+                        st.markdown(
+                            f"[Open this zKillboard Related report](https://zkillboard.com/related/{system_id}/{report_time}/)"
+                        )
+                    if audit:
+                        st.caption(
+                            "The displayed count is the number of distinct positive character IDs in Team A and Team B. "
+                            "Excluded entries are shown for comparison and are not counted."
+                        )
+                        st.json(audit)
+                    else:
+                        st.warning("Related-report audit data is unavailable for this record.")
         with blops_col:
             st.markdown("#### BLOPS / covert-drop indicators")
             st.caption(
