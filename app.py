@@ -59,6 +59,7 @@ st.markdown(
     .green { color:#7ce6bd; background:#12382f; border:1px solid #205746; }
     .amber { color:#ffd087; background:#3d2e17; border:1px solid #5a4322; }
     .red { color:#ff9b9b; background:#3e2028; border:1px solid #63303c; }
+    .blue { color:#b9e7ff; background:#14334a; border:1px solid #2e6d91; }
     .metric-label { color:var(--muted); font-size:.76rem; text-transform:uppercase; letter-spacing:.1em; }
     .metric-value { font-size:1.34rem; font-weight:700; margin-top:.12rem; }
     .small-note { color:var(--muted); font-size:.83rem; }
@@ -280,6 +281,16 @@ def analyze(character_id: int, name: str, lookback_days: int) -> dict[str, Any]:
         }
         if character_id in attacker_ids:
             relevant.append((km, attacker_ids - {character_id}))
+    gang_sizes = []
+    for km, _ in relevant:
+        player_attackers = {
+            int(attacker["character_id"])
+            for attacker in km.get("attackers", [])
+            if attacker.get("character_id") is not None
+        }
+        if character_id in player_attackers:
+            gang_sizes.append(len(player_attackers))
+    average_gang_size = sum(gang_sizes) / len(gang_sizes) if gang_sizes else None
     pilot_losses = [
         km for km in losses
         if int(km.get("victim", {}).get("character_id") or 0) == character_id
@@ -520,6 +531,8 @@ def analyze(character_id: int, name: str, lookback_days: int) -> dict[str, Any]:
         "id": character_id,
         "lookback_days": lookback_days,
         "kills": relevant,
+        "average_gang_size": average_gang_size,
+        "average_gang_kill_count": len(gang_sizes),
         "loss_count": len(pilot_losses),
         "kill_share": kill_share,
         "kill_rating": kill_rating,
@@ -678,13 +691,17 @@ if results:
                 f' &nbsp; <span class="badge {report["kill_rating_class"]}">'
                 f'KILL RATING · {report["kill_rating"].upper()} · {kill_share_text}</span>'
             )
+            gang_size_text = "—" if report["average_gang_size"] is None else f"{report['average_gang_size']:.1f} pilots"
+            gang_size_badge = (
+                f' &nbsp; <span class="badge blue">AVERAGE GANG SIZE · {gang_size_text.upper()}</span>'
+            )
             blops_badge = ""
             if report["blops_kill_count"] or report["blops_loss_count"] or report["cyno_loss_count"]:
                 blops_badge = ' &nbsp; <span class="badge red">POSSIBLE BLOPS DROPPER</span>'
             st.markdown(
                 f'<span class="badge {report["danger_class"]}">SOLO THREAT · {report["danger"].upper()}</span> &nbsp; '
                 f'<span class="badge amber">{report["pattern"].upper()} · {report["confidence"].upper()}</span>'
-                f'{kill_rating_badge}{blops_badge}',
+                f'{kill_rating_badge}{gang_size_badge}{blops_badge}',
                 unsafe_allow_html=True,
             )
 
@@ -699,7 +716,8 @@ if results:
             f"Kill rating bands: <20% Mostly Harmless · 20–<40% Low Threat · "
             f"40–<60% Dangerous · 60–<80% Very Dangerous · ≥80% Deadly. "
             f"This is a killmail-count share ({len(report['kills'])} kills / {report['loss_count']} losses; "
-            f"{activity_count} records), not an ISK-efficiency or skill score; small samples and incomplete killboard coverage can skew it."
+            f"{activity_count} records), not an ISK-efficiency or skill score; small samples and incomplete killboard coverage can skew it. "
+            f"Average gang size uses unique player attackers per killmail, pilot included, across {report['average_gang_kill_count']} kills."
         )
         st.caption(report["danger_reason"] + f" Pattern uses all available zKillboard attacker killmails in the last {report['lookback_days']} days; coverage may be incomplete.")
 
