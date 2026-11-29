@@ -1,0 +1,15 @@
+# Python environments and generated files
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+
+# Local configuration and secrets
+.env
+.env.*
+.streamlit/secrets.toml
+
+# Local screenshots and operating-system files
+upload/
+.DS_Store
+Thumbs.db
