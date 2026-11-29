@@ -167,11 +167,13 @@ def related_report_key(killmail: dict[str, Any]) -> tuple[int, str] | None:
         return None
 
 
-def related_report_participant_audit(report: dict[str, Any]) -> dict[str, Any]:
-    """Return the exact Related-report IDs used for the pilot count."""
+def related_report_participant_audit(
+    report: dict[str, Any], attacker_ids: set[int]
+) -> dict[str, Any]:
+    """Count the Related-report team matching this killmail's attackers."""
     summary = report.get("summary") if isinstance(report.get("summary"), dict) else {}
     team_values: dict[str, list[Any]] = {"teamA": [], "teamB": []}
-    pilot_ids: set[int] = set()
+    team_ids: dict[str, set[int]] = {"teamA": set(), "teamB": set()}
     ignored_entries: list[dict[str, Any]] = []
 
     for side in ("teamA", "teamB"):
@@ -190,7 +192,7 @@ def related_report_participant_audit(report: dict[str, Any]) -> dict[str, Any]:
             if character_id <= 0:
                 ignored_entries.append({"team": side, "index": index, "characterID": raw_id})
                 continue
-            pilot_ids.add(character_id)
+            team_ids[side].add(character_id)
 
     excluded = summary.get("excluded", [])
     if not isinstance(excluded, list):
@@ -200,21 +202,32 @@ def related_report_participant_audit(report: dict[str, Any]) -> dict[str, Any]:
         for entry in excluded
     ]
     complete = report.get("complete") is True
-    counted_ids = sorted(pilot_ids) if complete else []
+    attacker_ids = {int(value) for value in attacker_ids if int(value) > 0}
+    overlaps = {
+        side: len(team_ids[side] & attacker_ids)
+        for side in ("teamA", "teamB")
+    }
+    counted_team = None
+    if complete and attacker_ids and max(overlaps.values(), default=0) > 0:
+        highest_overlap = max(overlaps.values())
+        matching_sides = [side for side, overlap in overlaps.items() if overlap == highest_overlap]
+        if len(matching_sides) == 1:
+            counted_team = matching_sides[0]
+    counted_ids = sorted(team_ids[counted_team]) if counted_team else []
     return {
         "complete": complete,
         "teamA_character_ids_raw": team_values["teamA"],
         "teamB_character_ids_raw": team_values["teamB"],
+        "teamA_unique_ids": sorted(team_ids["teamA"]),
+        "teamB_unique_ids": sorted(team_ids["teamB"]),
+        "killmail_attacker_character_ids": sorted(attacker_ids),
+        "attacker_overlap_by_team": overlaps,
+        "counted_team": counted_team,
         "counted_unique_character_ids": counted_ids,
         "excluded_character_ids_not_counted": excluded_values,
         "ignored_team_entries": ignored_entries,
         "participant_count": len(counted_ids) if counted_ids else None,
     }
-
-
-def related_report_participant_count(report: dict[str, Any]) -> int | None:
-    """Count unique positive pilot IDs in complete Related-report teams."""
-    return related_report_participant_audit(report)["participant_count"]
 
 
 def get_kills(character_id: int, lookback_days: int, side: str = "kills") -> list[dict[str, Any]]:
@@ -323,6 +336,7 @@ def analyze(character_id: int, name: str, lookback_days: int) -> dict[str, Any]:
 
     engagement_sizes: dict[int, int | None] = {}
     related_key_by_kill_id: dict[int, tuple[int, str]] = {}
+    attackers_by_kill_id: dict[int, set[int]] = {}
     related_keys: set[tuple[int, str]] = set()
     for km in [item[0] for item in relevant] + pilot_losses:
         kill_id = int(km.get("killmail_id") or 0)
@@ -330,32 +344,43 @@ def analyze(character_id: int, name: str, lookback_days: int) -> dict[str, Any]:
         if not isinstance(attackers, list) or not attackers:
             engagement_sizes[kill_id] = None
             continue
-        raw_count = len(attackers) + 1
-        if raw_count > MAX_ASSOCIATE_GANG_SIZE:
-            engagement_sizes[kill_id] = raw_count
+        attacker_character_ids: set[int] = set()
+        for attacker in attackers:
+            try:
+                attacker_id = int(attacker.get("character_id"))
+            except (TypeError, ValueError, AttributeError):
+                continue
+            if attacker_id > 0:
+                attacker_character_ids.add(attacker_id)
+        if len(attacker_character_ids) > MAX_ASSOCIATE_GANG_SIZE:
+            engagement_sizes[kill_id] = len(attacker_character_ids)
             continue
         query_key = related_report_key(km)
         if query_key is None:
             engagement_sizes[kill_id] = None
             continue
         related_key_by_kill_id[kill_id] = query_key
+        attackers_by_kill_id[kill_id] = attacker_character_ids
         related_keys.add(query_key)
 
     # Many mails in one system/hour share the same report; fetch each report
     # once, with modest concurrency to overlap latency without request bursts.
-    related_counts: dict[tuple[int, str], int | None] = {}
-    related_audits: dict[tuple[int, str], dict[str, Any]] = {}
+    related_reports: dict[tuple[int, str], dict[str, Any]] = {}
     with ThreadPoolExecutor(max_workers=3) as pool:
         pending = {key: pool.submit(get_related_battle, *key) for key in related_keys}
         for key, future in pending.items():
             try:
-                audit = related_report_participant_audit(future.result())
-                related_audits[key] = audit
-                related_counts[key] = audit["participant_count"]
+                related_reports[key] = future.result()
             except Exception:
-                related_counts[key] = None
+                related_reports[key] = {}
+    related_audits_by_kill_id: dict[int, dict[str, Any]] = {}
     for kill_id, query_key in related_key_by_kill_id.items():
-        engagement_sizes[kill_id] = related_counts.get(query_key)
+        audit = related_report_participant_audit(
+            related_reports.get(query_key, {}),
+            attackers_by_kill_id.get(kill_id, set()),
+        )
+        related_audits_by_kill_id[kill_id] = audit
+        engagement_sizes[kill_id] = audit["participant_count"]
 
     def participants_for(killmail: dict[str, Any]) -> int | None:
         kill_id = int(killmail.get("killmail_id") or 0)
@@ -409,7 +434,7 @@ def analyze(character_id: int, name: str, lookback_days: int) -> dict[str, Any]:
                     "activity": "Kill",
                     "related_participants": participant_count,
                     "related_key": query_key,
-                    "related_audit": related_audits.get(query_key),
+                    "related_audit": related_audits_by_kill_id.get(kill_id),
                 })
         kill_ship_ids[int(km.get("killmail_id", 0))] = participating_ships
         pilot_kill_ship_ids[int(km.get("killmail_id", 0))] = pilot_ships
@@ -430,7 +455,7 @@ def analyze(character_id: int, name: str, lookback_days: int) -> dict[str, Any]:
                 "activity": "Loss",
                 "related_participants": participant_count,
                 "related_key": query_key,
-                "related_audit": related_audits.get(query_key),
+                "related_audit": related_audits_by_kill_id.get(kill_id),
             })
 
     # Lossmail fittings provide a direct cyno-capability clue. Only count a
@@ -762,15 +787,15 @@ if results:
             f"40–<60% Dangerous · 60–<80% Very Dangerous · ≥80% Deadly. "
             f"This is a killmail-count share ({len(report['kills'])} kills / {report['loss_count']} losses; "
             f"{activity_count} records), not an ISK-efficiency or skill score; small samples and incomplete killboard coverage can skew it. "
-        f"Average gang size uses complete zKillboard Related reports of ≤{MAX_ASSOCIATE_GANG_SIZE} unique pilots; "
+        f"Average gang size uses complete zKillboard Related reports where the attacker's team has ≤{MAX_ASSOCIATE_GANG_SIZE} unique pilots; "
         f"large or incomplete engagements are excluded ({report['average_gang_kill_count']} qualifying kills)."
         )
         st.caption(report["danger_reason"] + f" Pattern uses all available zKillboard attacker killmails in the last {report['lookback_days']} days; coverage may be incomplete.")
 
         ship_col, blops_col = st.columns([1, 1.35])
         with ship_col:
-            st.markdown(f"#### Top five ships · ≤{MAX_ASSOCIATE_GANG_SIZE} related pilots")
-            st.caption(f"Uses unique pilots in zKillboard's Related report for the same system and time. Engagements over {MAX_ASSOCIATE_GANG_SIZE} pilots, or without a complete report, are excluded. This is the doctrine-fleet filter; small gangs may still fly doctrine ships.")
+            st.markdown(f"#### Top five ships · ≤{MAX_ASSOCIATE_GANG_SIZE} attack-team pilots")
+            st.caption(f"Uses the Related-report team that matches the killmail's attackers. Engagements with over {MAX_ASSOCIATE_GANG_SIZE} pilots on that team, or without a complete report, are excluded. This is the doctrine-fleet filter; small gangs may still fly doctrine ships.")
             if report["top_ships"]:
                 for type_id, ship_name, count in report["top_ships"]:
                     st.markdown(f"- [{ship_name}](https://zkillboard.com/ship/{type_id}/) — **{count}** kill/loss records")
@@ -808,8 +833,9 @@ if results:
                         )
                     if audit:
                         st.caption(
-                            "The displayed count is the number of distinct positive character IDs in Team A and Team B. "
-                            "Excluded entries are shown for comparison and are not counted."
+                            "The count uses the single Related team with the greatest overlap with this killmail's "
+                            "attacker IDs; it does not add the victim/opposing team. A tie or no match is treated as "
+                            "uncertain and is not counted. Excluded entries are shown for comparison only."
                         )
                         st.json(audit)
                     else:
@@ -842,8 +868,8 @@ if results:
 
         left, right = st.columns([1, 1.25])
         with left:
-            st.markdown(f"#### Frequent associates · ≤{MAX_ASSOCIATE_GANG_SIZE} related pilots")
-            st.caption(f"Calculated from {report['associate_kill_count']} killmail(s) in complete zKillboard Related reports with no more than {MAX_ASSOCIATE_GANG_SIZE} unique pilots. Larger or incomplete engagements are excluded.")
+            st.markdown(f"#### Frequent associates · ≤{MAX_ASSOCIATE_GANG_SIZE} attack-team pilots")
+            st.caption(f"Calculated from {report['associate_kill_count']} killmail(s) in complete zKillboard Related reports with no more than {MAX_ASSOCIATE_GANG_SIZE} pilots on the attackers' team. Larger or incomplete engagements are excluded.")
             if report["associates"]:
                 for cid, assoc_name, count in report["associates"]:
                     st.markdown(f"- [{assoc_name}](https://zkillboard.com/character/{cid}/) — appeared with them on **{count}** recent killmail{'s' if count != 1 else ''}")
